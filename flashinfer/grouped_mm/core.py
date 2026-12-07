@@ -19,10 +19,15 @@ from typing import Optional
 import torch
 
 from ..api_logging import flashinfer_api
-from ..utils import backend_requirement, supported_compute_capability
+from ..utils import (
+    backend_requirement,
+    get_compute_capability,
+    supported_compute_capability,
+)
 from .cudnn import (
     _CUDNN_MOE_MIN_VERSION,
     _check_cudnn_version,
+    _cudnn_moe_block_scale_min_version,
     _run_cudnn_moe_block_scale_grouped_gemm_fp4,
     _run_cudnn_moe_block_scale_grouped_gemm_mxfp8,
     _run_cudnn_moe_grouped_gemm,
@@ -88,7 +93,7 @@ def grouped_mm_bf16(
     backend: str = "cudnn",
     tactic: int = -1,
 ) -> torch.Tensor:
-    r"""Grouped matrix multiplication with BF16/FP16 data types (cuDNN MOE backend, or the experimental Cake backend).
+    r"""Grouped matrix multiplication with BF16/FP16 data types (cuDNN MOE backend).
 
     Performs a grouped GEMM across experts, as used in Mixture-of-Experts layers.
     Mirrors :func:`flashinfer.mm_bf16` but for expert-partitioned inputs.
@@ -113,16 +118,10 @@ def grouped_mm_bf16(
     out_dtype : torch.dtype
         Output data type.  ``torch.bfloat16`` (default) or ``torch.float16``, ``torch.float32``.
     backend : str
-        Backend selector.  ``"cudnn"`` (default), or the experimental
-        ``"cake"`` backend (:mod:`flashinfer.experimental.cake_moe_grouped_gemm`,
-        SM100 / SM103 / SM107): generated ragged BF16 programs that read
-        ``m_indptr`` on the device, need no padding, produce bfloat16 outputs
-        only and require ``n % 256 == 0`` and ``k % 64 == 0``.  Naming it is the
-        opt-in and emits an ``ExperimentalWarning`` once.
+        Backend selector.  ``"cudnn"`` (default).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
-        plan; non-negative values select a specific plan.  The Cake backend has
-        a single program per architecture and accepts only ``-1``.
+        plan; non-negative values select a specific plan.
 
     Returns
     -------
@@ -137,17 +136,7 @@ def grouped_mm_bf16(
     >>> b = torch.randn(E, n, k, dtype=torch.bfloat16, device="cuda")
     >>> m_indptr = (torch.arange(E + 1, device="cuda") * tpe).to(torch.int32)
     >>> out = flashinfer.grouped_mm.grouped_mm_bf16(a, b, m_indptr)
-    >>> out_cake = flashinfer.grouped_mm.grouped_mm_bf16(a, b, m_indptr, backend="cake")
     """
-    if backend == "cake":
-        from ..experimental.cake_moe_grouped_gemm.cake_backend import (
-            grouped_mm_bf16_cake,
-        )
-
-        return grouped_mm_bf16_cake(
-            a, b, m_indptr, out=out, out_dtype=out_dtype, tactic=tactic
-        )
-
     if out is not None:
         out_dtype = out.dtype
 
@@ -420,7 +409,10 @@ def grouped_mm_mxfp8(
         out_dtype = out.dtype
 
     if backend == "cudnn":
-        _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, "grouped_mm_mxfp8")
+        major, minor = get_compute_capability(a.device)
+        _check_cudnn_version(
+            _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_mxfp8"
+        )
         return _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             a,
             b,
@@ -588,7 +580,10 @@ def grouped_mm_fp4(
         out_dtype = out.dtype
 
     if backend == "cudnn":
-        _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, "grouped_mm_fp4")
+        major, minor = get_compute_capability(a.device)
+        _check_cudnn_version(
+            _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_fp4"
+        )
         return _run_cudnn_moe_block_scale_grouped_gemm_fp4(
             a,
             b,

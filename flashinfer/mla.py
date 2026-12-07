@@ -370,7 +370,7 @@ class BatchMLAPagedAttentionWrapper:
             num_heads,
             page_size,
             sm_scale,
-            *profiler_args,  
+            *profiler_args,
         )
 
         return (out, lse) if return_lse else out

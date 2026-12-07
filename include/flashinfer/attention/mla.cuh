@@ -871,6 +871,34 @@ __device__ __forceinline__ void write_o(typename KTraits::SharedStorage* smem_st
   constexpr uint32_t HEAD_DIM_CKV = KTraits::HEAD_DIM_CKV;
   constexpr uint32_t UPCAST_STRIDE_FINAL_O = KTraits::UPCAST_STRIDE_FINAL_O;
   const uint32_t lane_idx = threadIdx.x, warpgroup_idx = threadIdx.z, warp_idx_in_wg = threadIdx.y;
+  if (partial_o != nullptr) {
+    // Each lane owns two columns in each 8-column half of the MMA fragment.
+    // Store the accumulators directly to keep split-K partials in FP32.
+    const uint32_t col = warpgroup_idx * (HEAD_DIM_CKV / 2) + 2 * (lane_idx % 4);
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) {
+      const uint32_t row = warp_idx_in_wg * 16 + 8 * j + lane_idx / 4;
+      if ((packed_offset + row) / num_heads < q_len) {
+        const uint32_t partial_row = blockIdx.x * KTraits::CTA_TILE_Q + row;
+        if (lane_idx % 4 == 0) {
+          partial_lse[partial_row] = (m[j] == typename KTraits::DTypeQKAccum(-math::inf))
+                                         ? -cuda::std::numeric_limits<float>::infinity()
+                                         : math::ptx_log2(d[j]) + float(m[j]);
+        }
+#pragma unroll
+        for (uint32_t mma_d = 0; mma_d < NUM_MMA_D_CKV / 2; ++mma_d) {
+          float* dst = partial_o + partial_row * HEAD_DIM_CKV + col + 16 * mma_d;
+          const float* frag = o_frag[mma_d] + 2 * j;
+          dst[0] = frag[0];
+          dst[1] = frag[1];
+          dst[8] = frag[4];
+          dst[9] = frag[5];
+        }
+      }
+    }
+    return;
+  }
+
   smem_t<KTraits::SWIZZLE_MODE_O> o_smem(smem_storage->o_smem);
 #pragma unroll
   for (uint32_t mma_d = 0; mma_d < NUM_MMA_D_CKV / 2; ++mma_d) {
@@ -880,7 +908,7 @@ __device__ __forceinline__ void write_o(typename KTraits::SharedStorage* smem_st
     uint32_t o_smem_offset_w = o_smem.template get_permuted_offset<UPCAST_STRIDE_FINAL_O>(
         warp_idx_in_wg * 16 + lane_idx % 16,
         warpgroup_idx * NUM_MMA_D_CKV + mma_d * 2 + lane_idx / 16);
-    o_smem.template stmatrix_m8n8x4(o_smem_offset_w, o_frag_f16);
+    o_smem.stmatrix_m8n8x4(o_smem_offset_w, o_frag_f16);
 #else
     uint32_t o_smem_offset_w = o_smem.template get_permuted_offset<UPCAST_STRIDE_FINAL_O>(
         warp_idx_in_wg * 16 + lane_idx / 4, warpgroup_idx * NUM_MMA_D_CKV + mma_d * 2);
@@ -893,82 +921,42 @@ __device__ __forceinline__ void write_o(typename KTraits::SharedStorage* smem_st
 #endif
   }
 
-  if (partial_o != nullptr) {
-    // write to partial_o
+  if (final_lse) {
 #pragma unroll
     for (uint32_t j = 0; j < 2; ++j) {
-      uint32_t q_idx = (packed_offset + warp_idx_in_wg * 16 + 8 * j + lane_idx / 4) / num_heads;
-      if (lane_idx % 4 == 0 && q_idx < q_len) {
-        float lse = (m[j] == typename KTraits::DTypeQKAccum(-math::inf))
-                        ? -cuda::std::numeric_limits<float>::infinity()
-                        : math::ptx_log2(d[j]) + float(m[j]);
-        partial_lse[(blockIdx.x * 4 + warp_idx_in_wg) * 16 + 8 * j + lane_idx / 4] = lse;
-      }
-    }
-
-    // step 1. smem to gmem
-    uint32_t o_smem_offset_w = o_smem.template get_permuted_offset<UPCAST_STRIDE_FINAL_O>(
-        warp_idx_in_wg * 16 + lane_idx / 8, warpgroup_idx * NUM_MMA_D_CKV + lane_idx % 8);
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
-      uint32_t q_idx = (packed_offset + warp_idx_in_wg * 16 + 4 * j + lane_idx / 8) / num_heads;
-      float* o_partial_ptr =
-          partial_o +
-          ((blockIdx.x * 4 + warp_idx_in_wg) * 16 + 4 * j + lane_idx / 8) * HEAD_DIM_CKV +
-          warpgroup_idx * (HEAD_DIM_CKV / 2) + (lane_idx % 8) * sizeof(float);
-#pragma unroll
-      for (uint32_t mma_d = 0; mma_d < NUM_MMA_D_CKV / 8; ++mma_d) {
-        if (q_idx < q_len) {
-          o_smem.template store_128b(o_smem_offset_w, o_partial_ptr);
-        }
-        o_partial_ptr += 8;
-        o_smem_offset_w = o_smem.template advance_offset_by_column<8>(o_smem_offset_w, mma_d);
-      }
-      o_smem_offset_w =
-          o_smem.template advance_offset_by_row<4, UPCAST_STRIDE_FINAL_O>(o_smem_offset_w) -
-          NUM_MMA_D_CKV;
-    }
-  } else {
-    // write to final_o
-
-    if (final_lse) {
-#pragma unroll
-      for (uint32_t j = 0; j < 2; ++j) {
-        uint32_t q, r;
-        num_heads.divmod(packed_offset + warp_idx_in_wg * 16 + 8 * j + lane_idx / 4, q, r);
-        if (lane_idx % 4 == 0 && q < q_len) {
-          final_lse[q * num_heads + r] = (m[j] == typename KTraits::DTypeQKAccum(-math::inf))
-                                             ? -cuda::std::numeric_limits<float>::infinity()
-                                             : math::ptx_log2(d[j]) + float(m[j]);
-          if (return_lse_base_on_e) {
-            final_lse[q * num_heads + r] *= math::loge2;
-          }
-        }
-      }
-    }
-
-    // step 1. smem to gmem
-    uint32_t o_smem_offset_w = o_smem.template get_permuted_offset<UPCAST_STRIDE_FINAL_O>(
-        warp_idx_in_wg * 16 + lane_idx / 8, warpgroup_idx * NUM_MMA_D_CKV + lane_idx % 8);
-#pragma unroll
-    for (uint32_t j = 0; j < 4; ++j) {
       uint32_t q, r;
-      num_heads.divmod(packed_offset + warp_idx_in_wg * 16 + 4 * j + lane_idx / 8, q, r);
-      DTypeO* o_final_ptr = final_o + q * o_stride_n + r * o_stride_h +
-                            warpgroup_idx * (HEAD_DIM_CKV / 2) +
-                            (lane_idx % 8) * upcast_size<DTypeO>();
-#pragma unroll
-      for (uint32_t mma_d = 0; mma_d < NUM_MMA_D_CKV / 8; ++mma_d) {
-        if (q < q_len) {
-          o_smem.template store_128b(o_smem_offset_w, o_final_ptr);
+      num_heads.divmod(packed_offset + warp_idx_in_wg * 16 + 8 * j + lane_idx / 4, q, r);
+      if (lane_idx % 4 == 0 && q < q_len) {
+        final_lse[q * num_heads + r] = (m[j] == typename KTraits::DTypeQKAccum(-math::inf))
+                                           ? -cuda::std::numeric_limits<float>::infinity()
+                                           : math::ptx_log2(d[j]) + float(m[j]);
+        if (return_lse_base_on_e) {
+          final_lse[q * num_heads + r] *= math::loge2;
         }
-        o_final_ptr += 8 * upcast_size<DTypeO>();
-        o_smem_offset_w = o_smem.template advance_offset_by_column<8>(o_smem_offset_w, mma_d);
       }
-      o_smem_offset_w =
-          o_smem.template advance_offset_by_row<4, UPCAST_STRIDE_FINAL_O>(o_smem_offset_w) -
-          NUM_MMA_D_CKV;
     }
+  }
+
+  uint32_t o_smem_offset_w = o_smem.template get_permuted_offset<UPCAST_STRIDE_FINAL_O>(
+      warp_idx_in_wg * 16 + lane_idx / 8, warpgroup_idx * NUM_MMA_D_CKV + lane_idx % 8);
+#pragma unroll
+  for (uint32_t j = 0; j < 4; ++j) {
+    uint32_t q, r;
+    num_heads.divmod(packed_offset + warp_idx_in_wg * 16 + 4 * j + lane_idx / 8, q, r);
+    DTypeO* o_final_ptr = final_o + q * o_stride_n + r * o_stride_h +
+                          warpgroup_idx * (HEAD_DIM_CKV / 2) +
+                          (lane_idx % 8) * upcast_size<DTypeO>();
+#pragma unroll
+    for (uint32_t mma_d = 0; mma_d < NUM_MMA_D_CKV / 8; ++mma_d) {
+      if (q < q_len) {
+        o_smem.template store_128b<DTypeO>(o_smem_offset_w, o_final_ptr);
+      }
+      o_final_ptr += 8 * upcast_size<DTypeO>();
+      o_smem_offset_w = o_smem.template advance_offset_by_column<8>(o_smem_offset_w, mma_d);
+    }
+    o_smem_offset_w =
+        o_smem.template advance_offset_by_row<4, UPCAST_STRIDE_FINAL_O>(o_smem_offset_w) -
+        NUM_MMA_D_CKV;
   }
 }
 

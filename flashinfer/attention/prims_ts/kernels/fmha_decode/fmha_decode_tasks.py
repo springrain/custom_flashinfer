@@ -14,11 +14,14 @@
 
 """Task definitions for the FMHA decode TS kernel.
 
-The schedule follows the SwapsMmaAb decode pipeline shape:
+Shared K/V streams follow the SwapsMmaAb decode pipeline shape:
 
 - HEAD: initial Q / K setup and first BMM1 wave
 - LOOP: staggered K/V loads with Qk0 -> Pv0 -> Qk1 -> Pv1
 - TAIL: final V loads, final BMM2, final correction/output
+
+Separate-operand conversion creates independent K and V tasks and rings;
+the MMA task still issues QK and PV serially.
 
 Each schedule is written as explicit TS resource transitions. Producer
 resources use acquire/work/commit; consumer resources use wait/work/release.
@@ -51,9 +54,10 @@ from cutlass.experimental.task_scheduling.schedule_builder import (
 )
 from cutlass.experimental.task_scheduling.task import Task
 
+from ...sage.modes import SageScoreScaling
 from ..stage import FmhaStage
 from ..task_compat import task_context_kwargs
-from .direct_sparse_metadata import DirectSparseMetadataView
+from .direct_sparse_metadata import DirectSparseMetadataView, HeadIndexedMetadataView
 from .fmha_decode_config import FmhaDecodeConfig
 from .fmha_decode_constants import (
     KV_INST0,
@@ -61,7 +65,11 @@ from .fmha_decode_constants import (
     KV_KIND_K,
     KV_KIND_V,
 )
+from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
+
 from .fmha_decode_resources.helpers_common import (
+    split_kv_grid_coord,
+    UniformQueryOffsets,
     _assume_nonnegative_i32,
     _q_group_token_base,
     _q_seq_bounds,
@@ -69,6 +77,7 @@ from .fmha_decode_resources.helpers_common import (
 )
 from .fmha_decode_resources.helpers_kv_tile_idx import (
     _runtime_last_valid_page_idx,
+    _runtime_configured_local_kv_tiles,
     _runtime_total_kv_tiles,
     _sliding_window_start_idx,
 )
@@ -169,35 +178,55 @@ class ScheduleTokenThrottleResource(MemoryResource):
 
 @dataclass(kw_only=True)
 class PackedDecodeWorkQueue(WorkQueue):
-    """CLC work queue that drops packed-Q tiles beyond a batch's Q length."""
+    """CLC work queue that drops Q padding and inactive KV requests."""
 
     cfg: cutlass.Constexpr[FmhaDecodeConfig] = field(init=False, default=None)
     cu_seqlens_q: Any = field(init=False, default=None)
+    seqlens_kv: Any = field(init=False, default=None)
+    num_heads_kv: Any = field(init=False, default=None)
 
     def __init__(
         self,
         cfg: FmhaDecodeConfig,
-        cu_seqlens_q: cute.Pointer,
+        cu_seqlens_q: cute.Pointer | UniformQueryOffsets,
+        seqlens_kv: cute.Pointer | None = None,
+        num_heads_kv: cutlass.Int32 | None = None,
         **kwargs: Any,
     ) -> None:
-        """Attach packed-Q metadata to the shared persistent work queue."""
+        """Attach request metadata to the shared persistent work queue."""
         super().__init__(**kwargs)
         self.cfg = cfg
         self.cu_seqlens_q = cu_seqlens_q
+        self.seqlens_kv = seqlens_kv
+        self.num_heads_kv = num_heads_kv
 
     @cute.jit
     def skip_work_tile_if(self, work_tile: Any) -> cutlass.Boolean:
-        """Skip a fetched Q group when its first token is outside this batch."""
-        q_group_cta_idx, _, b_idx = work_tile.tile_idx
+        """Skip empty KV requests and Q groups outside their live sequence."""
+        q_group_cta_idx, h_idx, b_idx = work_tile.tile_idx
+        empty_kv = cutlass.Boolean(False)
+        if cutlass.const_expr(self.seqlens_kv is not None):
+            lengths = self.seqlens_kv
+            if cutlass.const_expr(
+                self.cfg.use_q_token_kv_block_sparse_route
+                and not self.cfg.shares_sparse_pattern
+            ):
+                if cutlass.const_expr(isinstance(lengths, DirectSparseMetadataView)):
+                    lengths = lengths.with_head(h_idx)
+                else:
+                    lengths = HeadIndexedMetadataView(lengths, self.num_heads_kv, h_idx)
+            empty_kv = cutlass.Int32(lengths[b_idx]) <= cutlass.Int32(0)
         q_group_idx = cutlass.Int32(q_group_cta_idx)
-        if cutlass.const_expr(self.cfg.use_split_kv):
+        if cutlass.const_expr(self.cfg.uses_compact_split_grid):
+            q_group_idx = cutlass.Int32(cute.arch.block_idx()[2]) % self.cfg.num_q_ctas
+        elif cutlass.const_expr(self.cfg.use_split_kv):
             q_group_idx = q_group_idx // cutlass.Int32(self.cfg.splits_kv)
         _, seq_len_q = _q_seq_bounds(
             self.cfg,
             self.cu_seqlens_q,
             cutlass.Int32(b_idx),
         )
-        return _q_group_token_base(self.cfg, q_group_idx) >= seq_len_q
+        return empty_kv or _q_group_token_base(self.cfg, q_group_idx) >= seq_len_q
 
 
 def _page_offsets_consume(
@@ -236,13 +265,28 @@ def _can_hold_native_page_window(
     cfg: FmhaDecodeConfig,
     smem_page_offsets: MemoryResource | None,
 ) -> bool:
-    """Return whether one native page-ID stage covers every runtime KV range."""
+    """Return whether one native page-ID stage covers every runtime KV range.
+
+    A runtime launch selects the CTA-relative window only when its host KV
+    bound and count guarantee the entire instruction-aligned span fits.
+    Longer spans retain the ordinary staged pipeline.
+    """
     if (
         smem_page_offsets is None
         or not smem_page_offsets.use_native_paged_kv
         or cfg.use_sliding_window_causal
+        or (
+            not cfg.fixed_seqlen
+            and not (
+                cfg.runtime_split_kv
+                and cfg.runtime_page_window
+                and cfg.runtime_page_window_pages > 32
+            )
+        )
     ):
         return False
+    if cfg.runtime_split_kv:
+        return cfg.runtime_page_window
     pages_per_tile = cfg.tile_size_kv // cfg.num_tokens_per_page
     if cfg.uses_scattered_page_route:
         # Each sparse route gets a page-offset stage sized for its complete
@@ -310,7 +354,7 @@ def _staged_kv_load(
             section=section,
         )
         load_label = f"{label}_cached"
-    for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
+    for head_dim_stage_idx in range(cfg.num_raw_kv_head_dim_stages):
         # ProdAcquire/ProdWork/ProdCommit: issue one K or V slice into the
         # matching SMEM stage.
         resource.acquire()
@@ -514,16 +558,10 @@ def _decode_work_tile_schedule(
     body: Callable[[], None],
     non_skippable_head: Callable[[], None] | None = None,
 ) -> None:
-    """Trace one worker schedule, making only packed persistent data skippable."""
+    """Trace data work separately from persistent queue bookkeeping."""
     if cfg.use_persistent_scheduler:
         assert work_queue is not None
-        if not cfg.use_variable_seqlens_q:
-            with work_tile_loop(work_queue):
-                if non_skippable_head is not None:
-                    non_skippable_head()
-                body()
-                _work_queue_tail(work_queue)
-            return
+        # Schedule tracing passes resource proxies, so use the static config.
         with work_tile_loop(
             work_queue,
             skip_if=PackedDecodeWorkQueue.skip_work_tile_if,
@@ -562,13 +600,6 @@ def _decode_work_tile_schedule_with_invariant_bridge(
         # Descriptor backing storage depends only on the task's SMEM
         # allocation, so initialize it once before the persistent loop.
         invariant_setup()
-        if not cfg.use_variable_seqlens_q:
-            with work_tile_loop(work_queue):
-                active_prelude()
-                invariant = bridge()
-                body(invariant)
-                _work_queue_tail(work_queue)
-            return
         with work_tile_loop(
             work_queue,
             skip_if=PackedDecodeWorkQueue.skip_work_tile_if,
@@ -577,7 +608,11 @@ def _decode_work_tile_schedule_with_invariant_bridge(
                 active_prelude()
                 # Packed persistent QK reads Q's consumer-work stage directly,
                 # so it needs no descriptor task local crossing this guard.
-                body(None)
+                if cfg.use_variable_seqlens_q:
+                    body(None)
+                else:
+                    invariant = bridge()
+                    body(invariant)
             _work_queue_tail(work_queue)
         return
 
@@ -662,6 +697,7 @@ class DecodeGenTask(Task):
     def __init__(self, **kwargs: TaskKwarg) -> None:
         """Capture decode-specific task config and initialize cache slots."""
         self.cfg = kwargs.pop("cfg", None)
+        self.requested_splits = kwargs.pop("requested_splits", None)
         self.seqlens_kv = kwargs.pop("seqlens_kv", None)
         self.block_table_capacity = kwargs.pop("block_table_capacity", None)
         self.sparse_row_route_offsets = kwargs.pop("sparse_row_route_offsets", None)
@@ -673,6 +709,9 @@ class DecodeGenTask(Task):
         self.max_seq_len_kv = kwargs.pop("max_seq_len_kv", cutlass.Int32(0))
         self.seq_len_q = kwargs.pop("seq_len_q", None)
         self.domain_bias = kwargs.pop("domain_bias", 0)
+        # Iterations per loop step of the shared domain; the static schedule
+        # bound must already count scaled iterations.
+        self.domain_scale = kwargs.pop("domain_scale", 1)
         self.q_bound_resources = kwargs.pop("q_bound_resources", ())
         super().__init__(**kwargs)
         self._tmem_base_offset = cutlass.Int32(0)
@@ -709,25 +748,12 @@ class DecodeGenTask(Task):
             self._tmem_base_offset = _warp_broadcast_i32(loaded, 0)
 
     @cute.jit
-    def make_task_cache(
-        self,
-    ) -> tuple[
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-        cutlass.Int32,
-    ]:
+    def make_task_cache(self):
         """Return cached task-local values passed through StageInfo."""
         # The cache is threaded through StageInfo so resource methods can read
         # task-local constants without recomputing them or adding more
         # resource variables to every schedule edge.
-        return (
+        values = (
             self._tmem_base_offset,
             self._warp_grp_thread_idx,
             self._local_warp_idx,
@@ -739,6 +765,15 @@ class DecodeGenTask(Task):
             self._kv_valid_tile_end,
             self._kv_window_start,
         )
+
+        if cutlass.const_expr(self.cfg.runtime_split_kv):
+            count = (
+                cutlass.Int32(self.cfg.splits_kv)
+                if self.requested_splits is None
+                else self.requested_splits
+            )
+            values = (*values, count)
+        return values
 
     @cute.jit
     def _refresh_packed_q_bounds(self, work_tile: Any) -> None:
@@ -796,6 +831,12 @@ class DecodeGenTask(Task):
         context: ResourceContext | None = None,
     ) -> None:
         """Run one ordinary task tile and synchronize attention-sink tails."""
+        queue_work_tile = work_tile
+        if cutlass.const_expr(self.cfg is not None and self.cfg.runtime_split_kv):
+            work_tile = WorkTileInfo(
+                split_kv_grid_coord(self.cfg, work_tile.tile_idx),
+                work_tile.is_valid_tile,
+            )
         Task._run_task_body_impl(
             self,
             work_tile,
@@ -811,20 +852,10 @@ class DecodeGenTask(Task):
             # task graph.  Keep all persistent tasks on the same logical tile
             # until that tail has drained.  KV256's shared-KV alias instead
             # uses a narrow Load/Correction credit in the captured schedule.
-            if cutlass.const_expr(
-                self.cfg.use_variable_seqlens_q and self.cfg.use_persistent_scheduler
-            ):
-                assert isinstance(self.work_queue, PackedDecodeWorkQueue)
-                q_group_cta_idx, _, b_idx = work_tile.tile_idx
-                _, seq_len_q = _q_seq_bounds(
-                    self.cfg,
-                    self.work_queue.cu_seqlens_q,
-                    cutlass.Int32(b_idx),
-                )
-                q_group_idx = cutlass.Int32(q_group_cta_idx)
-                if _q_group_token_base(self.cfg, q_group_idx) < seq_len_q:
-                    prims.barrier_cta_sync(12, thread_count=16 * 32)
-            else:
+            # Tasks with ``skip_if`` reach this barrier only on tiles the work
+            # queue keeps, so tasks without it test the same predicate.
+            assert isinstance(self.work_queue, PackedDecodeWorkQueue)
+            if not self.work_queue.skip_work_tile_if(queue_work_tile):
                 prims.barrier_cta_sync(12, thread_count=16 * 32)
 
     @cute.jit
@@ -832,10 +863,9 @@ class DecodeGenTask(Task):
         self,
         context: ResourceContext | None = None,
     ) -> None:
-        """Drain inactive packed tiles before each unconditional active body."""
+        """Drain inactive tiles before each unconditional active body."""
         use_packed_early_stop = (
             self.cfg is not None
-            and self.cfg.use_variable_seqlens_q
             and self.cfg.use_persistent_scheduler
             and self._has_skip_if
         )
@@ -866,7 +896,8 @@ class DecodeGenTask(Task):
             self.dummy = cutlass.Boolean(True)
 
         while work_tile.is_valid_tile:
-            self._refresh_packed_q_bounds(work_tile)
+            if cutlass.const_expr(self.cfg.use_variable_seqlens_q):
+                self._refresh_packed_q_bounds(work_tile)
             # The tile is known active here. Running the complete schedule
             # without a dynamic skip guard keeps HEAD-produced pipeline state
             # in scope for LOOP and TAIL.
@@ -903,8 +934,23 @@ class DecodeGenTask(Task):
         self.dummy = cutlass.Boolean(True)
 
     def get_domain(self, tile_coord: cute.Coord) -> cutlass.Int32 | int:
-        """Return this task's loop domain for one static or persistent tile."""
+        """Return this task's loop domain for one static or persistent tile.
+
+        ``domain_scale`` multiplies the shared MMA-loop domain for tasks that
+        run several schedule iterations per loop step. A static fallback
+        returns the schedule's own bound, which is already scaled.
+        """
+        domain = self._shared_loop_domain(tile_coord)
+        if self.domain_scale == 1 or domain is self.domain:
+            return domain
+        return domain * cutlass.Int32(self.domain_scale)
+
+    def _shared_loop_domain(self, tile_coord: cute.Coord) -> cutlass.Int32 | int:
+        """Return the MMA-loop domain plus bias, or the static schedule bound."""
         if self.cfg is None:
+            return self.domain
+        if cutlass.const_expr(not self.cfg.fixed_seqlen and self.seq_len_q is None):
+            # Padding and scheduler tasks do not consume request dimensions.
             return self.domain
 
         # Sparse rows have a runtime-dependent number of prepared KV routes
@@ -993,6 +1039,7 @@ class DecodeGenTask(Task):
         if (
             self.seqlens_kv is None
             and not self.cfg.use_split_kv
+            and self.cfg.fixed_seqlen
             and not self.cfg.uses_runtime_q_kv_union
         ):
             return self.domain
@@ -1003,6 +1050,7 @@ class DecodeGenTask(Task):
         # causal/window/split coordinate construction in every task warp.
         if cutlass.const_expr(
             not self.cfg.use_split_kv
+            and self.cfg.fixed_seqlen
             and not self.cfg.uses_runtime_q_kv_union
             and not self.cfg.use_sliding_window_causal
         ):
@@ -1018,11 +1066,12 @@ class DecodeGenTask(Task):
             )
             return loop_domain + cutlass.Int32(self.domain_bias)
 
-        # Decode the logical Q tile with the configured physical split fanout,
-        # then derive its causal/window K union and useful runtime split prefix.
+        # Work-tile coordinates retain the configured capacity stride.
         q_group_cta_idx = cutlass.Int32(tile_coord[0])
         q_group_idx = q_group_cta_idx
-        if self.cfg.use_split_kv:
+        if self.cfg.uses_compact_split_grid:
+            q_group_idx = cutlass.Int32(cute.arch.block_idx()[2]) % self.cfg.num_q_ctas
+        elif self.cfg.use_split_kv:
             q_group_idx = q_group_cta_idx // cutlass.Int32(self.cfg.splits_kv)
         q_token_base = _q_group_token_base(self.cfg, q_group_idx)
         seq_len_q = (
@@ -1048,24 +1097,20 @@ class DecodeGenTask(Task):
         # Split-KV groups CTAs by K/V split. The loop domain is rounded so
         # each CTA in the group executes the same number of instruction pairs.
         if self.cfg.use_split_kv:
-            # The useful active prefix is derived from this configured-fanout
-            # local span at kernel entry. Recomputing it in every scheduled
-            # task produces the same span but adds a runtime integer division
-            # to each task warp.
-            splits_kv = cutlass.Int32(self.cfg.splits_kv)
-            num_insts_kv = cutlass.Int32(self.cfg.num_insts_kv)
-            tiles_per_cta_group = splits_kv * num_insts_kv
-            num_groups = (
-                total_kv_tiles + tiles_per_cta_group - cutlass.Int32(1)
-            ) // tiles_per_cta_group
-            total_kv_tiles = cute.math.max(
-                num_groups * num_insts_kv,
-                num_insts_kv,
+            # The domain and tile consumers share the instruction-aligned
+            # partition. Runtime launches carry its host-prepared reciprocal.
+            total_kv_tiles = _runtime_configured_local_kv_tiles(
+                self.cfg,
+                seq_len_kv,
+                seq_len_q,
+                q_token_base,
+                requested_splits=self.requested_splits,
             )
-            # Physical split coordinates and page-cache strides are laid out with
-            # the configured launch fanout.  Runtime pruning only shortens the
-            # useful prefix; it must not renumber the remaining CTAs.
-            split_idx = cutlass.Int32(tile_coord[0]) % cutlass.Int32(self.cfg.splits_kv)
+            split_idx = cutlass.Int32(cute.arch.block_idx()[0])
+            if not self.cfg.uses_compact_split_grid:
+                split_idx = cutlass.Int32(tile_coord[0]) % cutlass.Int32(
+                    self.cfg.splits_kv
+                )
             self._kv_raw_tile_base = skipped_tiles + split_idx * total_kv_tiles
         else:
             self._kv_raw_tile_base = skipped_tiles
@@ -1085,37 +1130,39 @@ class DecodeGenTask(Task):
 #   TAIL:    V(last-1) + V(last)
 # Dense paged-KV consumes page offsets produced by PageTableTask. Sparse
 # paged-KV instead consumes physical page IDs retained with its prepared route.
+# A Sage plan's load warp also fills each instance's ``sfK`` ring with
+# ``cp.async`` copies right after the K tile the words belong to.
 # ======================================================================
-def _resolve_and_store_sparse_route(
+def _prefetch_sparse_route(
     sparse_kv_metadata: MemoryResource | None,
-    section: FmhaStage,
-    prefetch: tuple[Any, Any] | None = None,
-    *,
-    pipeline: bool = True,
-) -> tuple[tuple[Any, Any, Any, Any] | None, tuple[Any, Any] | None]:
-    """Resolve one prepared route and retain it for the matching K/V pair.
+    target: str,
+) -> tuple[Any, Any] | None:
+    """Issue one prepared route-record load; dense profiles get ``None``.
 
-    Returns ``(route, prefetch)``. With ``pipeline`` the record load is issued
-    one resolution ahead: HEAD loads its own record immediately, and every
-    resolution issues the load for the next one (LOOP iteration 0 from HEAD,
-    iteration i + 1 from iteration i) before the caller's K TMA burst, so the
-    global-memory latency overlaps that issue instead of stalling the load
-    warp. Callers pass the returned ``prefetch`` back into the next resolution
-    of the same instance, the way ``_staged_kv_load`` threads its cached page
-    IDs. Without ``pipeline`` the record is loaded where it is resolved and no
-    state is returned; the split-ring load variants use this because the
-    pipelined form measured slower for them. Dense profiles pass ``None`` and
-    get ``(None, None)``.
+    Route records are loaded one resolution ahead so their global-memory
+    latency overlaps other load-warp work instead of stalling it. Callers
+    pass the result to the instance's next ``_resolve_and_store_sparse_route``,
+    the way ``_staged_kv_load`` threads its cached page IDs.
     """
 
     if sparse_kv_metadata is None:
-        return None, None
-    if not pipeline:
-        prefetch = sparse_kv_metadata.prefetch_route(
-            target="head" if section == FmhaStage.Head else "current_loop"
-        )
-    elif section == FmhaStage.Head:
-        prefetch = sparse_kv_metadata.prefetch_route(target="head")
+        return None
+    return sparse_kv_metadata.prefetch_route(target=target)
+
+
+def _resolve_and_store_sparse_route(
+    sparse_kv_metadata: MemoryResource | None,
+    section: FmhaStage,
+    prefetch: tuple[Any, Any] | None,
+) -> tuple[Any, Any, Any, Any] | None:
+    """Resolve one prepared route and retain it for the matching K/V pair.
+
+    ``prefetch`` is the record load issued earlier by
+    ``_prefetch_sparse_route``. Dense profiles pass ``None`` and get ``None``.
+    """
+
+    if sparse_kv_metadata is None:
+        return None
     assert prefetch is not None
     prefetched_record_word, prefetched_record_offset = prefetch
     (
@@ -1134,18 +1181,12 @@ def _resolve_and_store_sparse_route(
         resolved_atom_validity=resolved_atom_validity,
         route_record_word_offset=route_record_word_offset,
     )
-    next_prefetch = None
-    if pipeline:
-        next_prefetch = sparse_kv_metadata.prefetch_route(
-            target="first_loop" if section == FmhaStage.Head else "next_loop"
-        )
-    route = (
+    return (
         resolved_record_word,
         resolved_origin1,
         resolved_atom_validity,
         route_record_word_offset,
     )
-    return route, next_prefetch
 
 
 def _publish_sparse_softmax_route(
@@ -1173,6 +1214,32 @@ def _publish_sparse_softmax_route(
     sparse_softmax_metadata.commit()
 
 
+def _publish_k_scales(
+    sage_k_scales: MemoryResource | None,
+    route: tuple[Any, Any, Any, Any] | None,
+    section: FmhaStage,
+) -> None:
+    """Fill one ``sfK`` ring stage for the K tile just loaded.
+
+    The words are the tile's atoms of the prepared scales, a block-sparse
+    route's or a dense tile's; the ring's ``AsyncLoad`` commit completes the
+    stage once the copies land.
+    """
+
+    if sage_k_scales is None:
+        return
+    sage_k_scales.acquire()
+    if route is None:
+        sage_k_scales.copy_tile(section=section)
+    else:
+        resolved_record_word, resolved_origin1, _, _ = route
+        sage_k_scales.copy_route(
+            resolved_record_word=resolved_record_word,
+            resolved_origin1=resolved_origin1,
+        )
+    sage_k_scales.commit()
+
+
 def create_load_task(
     smem_q: MemoryResource,
     smem_kv: MemoryResource,
@@ -1186,12 +1253,18 @@ def create_load_task(
     sparse_kv_metadata1: MemoryResource | None = None,
     sparse_softmax_metadata0: MemoryResource | None = None,
     sparse_softmax_metadata1: MemoryResource | None = None,
+    sage_k_scales0: MemoryResource | None = None,
+    sage_k_scales1: MemoryResource | None = None,
     warp_idx: int | None = None,
     num_warps: int | None = None,
     task_class: type[DecodeGenTask] = DecodeGenTask,
     **kw: TaskKwarg,
 ) -> Task:
-    """Create the shared-KV load task and optional page-offset dependency."""
+    """Create the shared-KV load task and optional page-offset dependency.
+
+    ``sage_k_scales0/1`` are a Sage plan's ``sfK`` rings, which the task
+    fills after each K tile.
+    """
     hold_page_window = _can_hold_native_page_window(cfg, smem_page_offsets)
     head_labels = ("load_k0",) if cfg.num_insts_kv == 1 else ("load_k0", "load_k1")
     tail_labels = ("load_v0",) if cfg.num_insts_kv == 1 else ("load_v0", "load_v1")
@@ -1205,18 +1278,20 @@ def create_load_task(
         sparse_kv_metadata1: MemoryResource | None = None,
         sparse_softmax_metadata0: MemoryResource | None = None,
         sparse_softmax_metadata1: MemoryResource | None = None,
+        sage_k_scales0: MemoryResource | None = None,
+        sage_k_scales1: MemoryResource | None = None,
     ) -> None:
         """Build the shared-KV load cadence for HEAD, LOOP, and TAIL."""
         smem_q.init_load_state()
         smem_kv.init_load_state()
-        for sparse_resource in (
+        for resource in (
             sparse_kv_metadata0,
             sparse_kv_metadata1,
             sparse_softmax_metadata0,
             sparse_softmax_metadata1,
         ):
-            if sparse_resource is not None:
-                sparse_resource.init_load_state()
+            if resource is not None:
+                resource.init_load_state()
         cached_page_ids = None
         if smem_page_offsets is not None:
             if cfg.num_head_dim_stages_kv > 1 and not cfg.uses_scattered_page_route:
@@ -1238,12 +1313,24 @@ def create_load_task(
                 cached_page_ids=cached_page_ids,
             )
 
-        route_metadata_by_label = {
-            "load_k0": (sparse_kv_metadata0, sparse_softmax_metadata0),
-            "load_k1": (sparse_kv_metadata1, sparse_softmax_metadata1),
+        # The resources that follow each instance's K tile: its route metadata
+        # and Softmax route stage of a block-sparse plan, and its ``sfK`` ring
+        # of a Sage plan.
+        k_resources_by_label = {
+            "load_k0": (sparse_kv_metadata0, sparse_softmax_metadata0, sage_k_scales0),
+            "load_k1": (sparse_kv_metadata1, sparse_softmax_metadata1, sage_k_scales1),
         }
 
-        # HEAD: load Q once, then prefetch K for each active instance.
+        # HEAD: issue every instance's route-record load before Q, so their
+        # global-memory latency overlaps the wait for the previous work tile
+        # to release Q and the Q load itself. One cadence serves dense and
+        # block-sparse loads: the route helpers skip a dense profile's
+        # ``None`` metadata resources, and the K-scale publish fills a Sage
+        # plan's ring from the dense tile or from the route.
+        prefetch_by_label = {
+            label: _prefetch_sparse_route(k_resources_by_label[label][0], "head")
+            for label in head_labels
+        }
         smem_q.acquire()
         smem_q.tma_load()
         smem_q.commit()
@@ -1256,22 +1343,21 @@ def create_load_task(
                 smem_page_offsets.wait()
             else:
                 _page_offsets_consume(smem_page_offsets)
-        # Dense profiles have no route metadata: the resolve and publish
-        # helpers are no-ops for ``None`` resources, so one cadence serves
-        # both dense and block-sparse loads.
-        prefetch_by_label = {}
         head_routes = []
         for label in head_labels:
-            kv_metadata, softmax_metadata = route_metadata_by_label[label]
-            route, prefetch_by_label[label] = _resolve_and_store_sparse_route(
-                kv_metadata, FmhaStage.Head
+            kv_metadata, softmax_metadata, sage_k_scales = k_resources_by_label[label]
+            route = _resolve_and_store_sparse_route(
+                kv_metadata, FmhaStage.Head, prefetch_by_label[label]
             )
+            # Each resolution issues its successor's record load ahead of its
+            # K copies, which gives the load the longest lead time.
+            prefetch_by_label[label] = _prefetch_sparse_route(kv_metadata, "first_loop")
             _kv_load(label, FmhaStage.Head)
-            if route is not None:
-                head_routes.append((softmax_metadata, route))
+            head_routes.append((softmax_metadata, route, sage_k_scales))
         # Issue all K tiles before a metadata FIFO can backpressure the load warp.
-        for softmax_metadata, route in head_routes:
+        for softmax_metadata, route, sage_k_scales in head_routes:
             _publish_sparse_softmax_route(softmax_metadata, route)
+            _publish_k_scales(sage_k_scales, route, FmhaStage.Head)
 
         # LOOP: each iter prefetches the full ``num_insts_kv`` K/V pair set.
         # When P aliases the consumed S columns, MMA must consume each V/P pair
@@ -1285,20 +1371,22 @@ def create_load_task(
             loop_labels = ("load_k0", "load_v0", "load_k1", "load_v1")
         with domain_loop(0, domain, 1, unroll=1):
             # Generic V-first profiles consume their retained route before the
-            # matching K label replaces it.
-            loop_routes = []
+            # matching K label replaces it. Each route goes to its Softmax
+            # consumer right after its own K issue instead of waiting for the
+            # other instance's loads.
             for label in loop_labels:
-                kv_metadata, softmax_metadata = route_metadata_by_label.get(
-                    label, (None, None)
+                kv_metadata, softmax_metadata, sage_k_scales = k_resources_by_label.get(
+                    label, (None, None, None)
                 )
-                route, prefetch_by_label[label] = _resolve_and_store_sparse_route(
+                route = _resolve_and_store_sparse_route(
                     kv_metadata, FmhaStage.Loop, prefetch_by_label.get(label)
                 )
+                prefetch_by_label[label] = _prefetch_sparse_route(
+                    kv_metadata, "next_loop"
+                )
                 _kv_load(label, FmhaStage.Loop)
-                if route is not None:
-                    loop_routes.append((softmax_metadata, route))
-            for sparse_softmax_metadata, route in loop_routes:
-                _publish_sparse_softmax_route(sparse_softmax_metadata, route)
+                _publish_sparse_softmax_route(softmax_metadata, route)
+                _publish_k_scales(sage_k_scales, route, FmhaStage.Loop)
 
         # TAIL: load the final V tile for each active instance's last BMM2.
         for label in tail_labels:
@@ -1315,6 +1403,8 @@ def create_load_task(
         sparse_kv_metadata1: MemoryResource | None,
         sparse_softmax_metadata0: MemoryResource | None,
         sparse_softmax_metadata1: MemoryResource | None,
+        sage_k_scales0: MemoryResource | None,
+        sage_k_scales1: MemoryResource | None,
         work_queue: WorkQueue | None,
         schedule_token_throttle: MemoryResource | None,
     ) -> None:
@@ -1332,6 +1422,8 @@ def create_load_task(
                 sparse_kv_metadata1,
                 sparse_softmax_metadata0,
                 sparse_softmax_metadata1,
+                sage_k_scales0,
+                sage_k_scales1,
             ),
             lambda: _schedule_token_throttle_head(schedule_token_throttle),
         )
@@ -1359,6 +1451,8 @@ def create_load_task(
         sparse_kv_metadata1,
         sparse_softmax_metadata0,
         sparse_softmax_metadata1,
+        sage_k_scales0,
+        sage_k_scales1,
         work_queue,
         schedule_token_throttle,
     )
@@ -1371,9 +1465,9 @@ def create_load_task(
     if work_queue is not None:
         src.append(work_queue)
     dst = [smem_q, smem_kv]
-    for sparse_resource in sparse_resources:
-        if sparse_resource is not None and sparse_resource not in dst:
-            dst.append(sparse_resource)
+    for resource in (*sparse_resources, sage_k_scales0, sage_k_scales1):
+        if resource is not None and resource not in dst:
+            dst.append(resource)
     if schedule_token_throttle is not None:
         dst.append(schedule_token_throttle)
     return task_class(
@@ -1520,18 +1614,24 @@ def create_page_offsets_task_split_kv(
         _page_offsets_produce(smem_page_offsets_k, "load_k0", FmhaStage.Head)
         if membership_lifetime is not None:
             membership_lifetime.commit()
-        _page_offsets_produce(smem_page_offsets_k, "load_k1", FmhaStage.Head)
+        if cfg.num_insts_kv != 1:
+            _page_offsets_produce(smem_page_offsets_k, "load_k1", FmhaStage.Head)
 
         # LOOP: mirror LoadTask's cross-resource consumption order exactly.
         with domain_loop(0, domain, 1, unroll=1):
-            _page_offsets_produce(smem_page_offsets_v, "load_v0", FmhaStage.Loop)
+            if not cfg.uses_dual_kv_transform:
+                _page_offsets_produce(smem_page_offsets_v, "load_v0", FmhaStage.Loop)
             _page_offsets_produce(smem_page_offsets_k, "load_k0", FmhaStage.Loop)
-            _page_offsets_produce(smem_page_offsets_v, "load_v1", FmhaStage.Loop)
-            _page_offsets_produce(smem_page_offsets_k, "load_k1", FmhaStage.Loop)
+            if cfg.uses_dual_kv_transform:
+                _page_offsets_produce(smem_page_offsets_v, "load_v0", FmhaStage.Loop)
+            if cfg.num_insts_kv != 1:
+                _page_offsets_produce(smem_page_offsets_v, "load_v1", FmhaStage.Loop)
+                _page_offsets_produce(smem_page_offsets_k, "load_k1", FmhaStage.Loop)
 
         # TAIL: drain V0/V1 through distinct page-offset stages.
         _page_offsets_produce(smem_page_offsets_v, "load_v0", FmhaStage.Tail)
-        _page_offsets_produce(smem_page_offsets_v, "load_v1", FmhaStage.Tail)
+        if cfg.num_insts_kv != 1:
+            _page_offsets_produce(smem_page_offsets_v, "load_v1", FmhaStage.Tail)
 
     @_schedule_with_optional_resources
     def page_offsets_schedule(
@@ -1670,6 +1770,8 @@ def create_load_task_split_kv(
     sparse_kv_metadata1: MemoryResource | None = None,
     sparse_softmax_metadata0: MemoryResource | None = None,
     sparse_softmax_metadata1: MemoryResource | None = None,
+    sage_k_scales0: MemoryResource | None = None,
+    sage_k_scales1: MemoryResource | None = None,
     warp_idx: int | None = None,
     num_warps: int | None = None,
     task_name: str = "LoadTask",
@@ -1679,6 +1781,8 @@ def create_load_task_split_kv(
     """Create loads for independent K0/K1/V0/V1 resources.
 
     Here ``split`` describes those resources, not split-KV reduction.
+    ``sage_k_scales0/1`` are a Sage plan's ``sfK`` rings, which the task
+    fills after each K tile.
     """
     if schedule_token_throttle is not None and work_queue is None:
         raise ValueError("schedule-token throttle requires a work queue")
@@ -1705,10 +1809,13 @@ def create_load_task_split_kv(
         smem_page_offsets: MemoryResource | None,
         smem_page_offsets_v: MemoryResource | None = None,
         schedule_token_throttle: MemoryResource | None = None,
+        sage_k_scales0: MemoryResource | None = None,
+        sage_k_scales1: MemoryResource | None = None,
     ) -> None:
         """Build the split-resource K/V load cadence for all schedule phases."""
         if smem_q is not None:
             smem_q.init_load_state()
+        sage_k_scales_by_label = {"load_k0": sage_k_scales0, "load_k1": sage_k_scales1}
         active_instances = (
             (
                 smem_k0,
@@ -1727,6 +1834,7 @@ def create_load_task_split_kv(
                 "load_v1",
             ),
         )
+        active_instances = active_instances[: cfg.num_insts_kv]
         # Preserve the original full-resource lowering order while allowing a
         # per-instance task to omit the other stream's resources.
         for resource in (smem_k0, smem_k1, smem_v0, smem_v1):
@@ -1759,7 +1867,7 @@ def create_load_task_split_kv(
             """Acquire, load all head-dim stages, and release page offsets."""
             if not hold_page_window:
                 _page_offsets_consume(offsets, label.replace("load", "read_offsets"))
-            for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
+            for head_dim_stage_idx in range(cfg.num_raw_kv_head_dim_stages):
                 resource.acquire()
                 getattr(resource, label)(
                     section=section, head_dim_stage_idx=head_dim_stage_idx
@@ -1768,6 +1876,14 @@ def create_load_task_split_kv(
             if not hold_page_window:
                 _page_offsets_release(offsets)
 
+        # Issue every instance's HEAD route-record load before Q, so their
+        # global-memory latency overlaps the wait for the previous work tile
+        # to release Q and the Q load itself.
+        prefetch_by_label = {
+            load_k: _prefetch_sparse_route(sparse_kv_metadata, "head")
+            for smem_k, _, sparse_kv_metadata, _, load_k, _ in active_instances
+            if smem_k is not None
+        }
         if smem_q is not None:
             smem_q.acquire()
             smem_q.tma_load()
@@ -1789,19 +1905,33 @@ def create_load_task_split_kv(
         ) in active_instances:
             if smem_k is None:
                 continue
-            route, _ = _resolve_and_store_sparse_route(
-                sparse_kv_metadata, FmhaStage.Head, pipeline=False
+            route = _resolve_and_store_sparse_route(
+                sparse_kv_metadata, FmhaStage.Head, prefetch_by_label[load_k]
             )
             load_tile(smem_k, load_k, smem_page_offsets_k, FmhaStage.Head)
-            head_routes.append((sparse_softmax_metadata, route))
+            head_routes.append(
+                (sparse_softmax_metadata, route, sage_k_scales_by_label[load_k])
+            )
         # In the combined task, preserve both K issues ahead of Softmax
         # backpressure. A per-instance task naturally stages its sole route.
-        for sparse_softmax_metadata, route in head_routes:
+        for sparse_softmax_metadata, route, sage_k_scales in head_routes:
             _publish_sparse_softmax_route(sparse_softmax_metadata, route)
+            _publish_k_scales(sage_k_scales, route, FmhaStage.Head)
+        # Successor record loads go out after the K copies and the route
+        # publish, here and in the loop. Queued ahead of the copies, a record
+        # load delays the shared-memory reads of the route origins that feed
+        # their coordinates, and with them the work tile's first K tiles and
+        # Softmax routes.
+        prefetch_by_label = {
+            load_k: _prefetch_sparse_route(sparse_kv_metadata, "first_loop")
+            for smem_k, _, sparse_kv_metadata, _, load_k, _ in active_instances
+            if smem_k is not None
+        }
 
         with domain_loop(0, domain, 1, unroll=1):
             # V consumes the retained route before the next K overwrites it.
-            loop_routes = []
+            # Each route goes to its Softmax consumer right after its own K
+            # issue instead of waiting for the other instance's loads.
             for (
                 smem_k,
                 smem_v,
@@ -1813,19 +1943,19 @@ def create_load_task_split_kv(
                 if smem_k is None:
                     continue
                 assert smem_v is not None
-                load_tile(
-                    smem_v,
-                    load_v,
-                    smem_page_offsets_v_local,
-                    FmhaStage.Loop,
-                )
-                route, _ = _resolve_and_store_sparse_route(
-                    sparse_kv_metadata, FmhaStage.Loop, pipeline=False
+                if not cfg.uses_dual_kv_transform:
+                    load_tile(smem_v, load_v, smem_page_offsets_v_local, FmhaStage.Loop)
+                route = _resolve_and_store_sparse_route(
+                    sparse_kv_metadata, FmhaStage.Loop, prefetch_by_label[load_k]
                 )
                 load_tile(smem_k, load_k, smem_page_offsets_k, FmhaStage.Loop)
-                loop_routes.append((sparse_softmax_metadata, route))
-            for sparse_softmax_metadata, route in loop_routes:
                 _publish_sparse_softmax_route(sparse_softmax_metadata, route)
+                _publish_k_scales(sage_k_scales_by_label[load_k], route, FmhaStage.Loop)
+                if cfg.uses_dual_kv_transform:
+                    load_tile(smem_v, load_v, smem_page_offsets_v_local, FmhaStage.Loop)
+                prefetch_by_label[load_k] = _prefetch_sparse_route(
+                    sparse_kv_metadata, "next_loop"
+                )
 
         for _, smem_v, _, _, _, load_v in active_instances:
             if smem_v is not None:
@@ -1851,6 +1981,8 @@ def create_load_task_split_kv(
         sparse_softmax_metadata1: MemoryResource | None,
         smem_page_offsets: MemoryResource | None,
         smem_page_offsets_v: MemoryResource | None,
+        sage_k_scales0: MemoryResource | None,
+        sage_k_scales1: MemoryResource | None,
         work_queue: WorkQueue | None,
         schedule_token_throttle: MemoryResource | None,
     ) -> None:
@@ -1871,13 +2003,15 @@ def create_load_task_split_kv(
                 smem_page_offsets,
                 smem_page_offsets_v,
                 schedule_token_throttle,
+                sage_k_scales0,
+                sage_k_scales1,
             ),
             lambda: _schedule_token_throttle_head(schedule_token_throttle),
         )
 
-    for smem_k, sparse_kv_metadata, sparse_softmax_metadata in (
-        (smem_k0, sparse_kv_metadata0, sparse_softmax_metadata0),
-        (smem_k1, sparse_kv_metadata1, sparse_softmax_metadata1),
+    for smem_k, sparse_kv_metadata, sparse_softmax_metadata, sage_k_scales in (
+        (smem_k0, sparse_kv_metadata0, sparse_softmax_metadata0, sage_k_scales0),
+        (smem_k1, sparse_kv_metadata1, sparse_softmax_metadata1, sage_k_scales1),
     ):
         if smem_k is None and (
             sparse_kv_metadata is not None or sparse_softmax_metadata is not None
@@ -1885,6 +2019,8 @@ def create_load_task_split_kv(
             raise ValueError("inactive K/V instances cannot own sparse metadata")
         if sparse_softmax_metadata is not None and sparse_kv_metadata is None:
             raise ValueError("Softmax sparse metadata requires retained KV metadata")
+        if sage_k_scales is not None and smem_k is None:
+            raise ValueError("a Sage K scale ring follows its instance's K tiles")
     if sparse_kv_metadata0 is not None or sparse_kv_metadata1 is not None:
         if smem_page_offsets is not None or smem_page_offsets_v is not None:
             raise ValueError(
@@ -1903,6 +2039,8 @@ def create_load_task_split_kv(
         sparse_softmax_metadata1,
         smem_page_offsets,
         smem_page_offsets_v,
+        sage_k_scales0,
+        sage_k_scales1,
         work_queue,
         schedule_token_throttle,
     )
@@ -1923,14 +2061,16 @@ def create_load_task_split_kv(
         for resource in (smem_q, smem_k0, smem_k1, smem_v0, smem_v1)
         if resource is not None
     ]
-    for sparse_resource in (
+    for resource in (
         sparse_kv_metadata0,
         sparse_kv_metadata1,
         sparse_softmax_metadata0,
         sparse_softmax_metadata1,
+        sage_k_scales0,
+        sage_k_scales1,
     ):
-        if sparse_resource is not None:
-            dst.append(sparse_resource)
+        if resource is not None:
+            dst.append(resource)
     if schedule_token_throttle is not None:
         dst.append(schedule_token_throttle)
     q_bound_resources = tuple(
@@ -1968,14 +2108,16 @@ def create_block_sparse_load_tasks_per_inst(
     sparse_softmax_metadata0: MemoryResource,
     sparse_softmax_metadata1: MemoryResource,
     warp_indices: tuple[int, int],
+    sage_k_scales0: MemoryResource | None = None,
+    sage_k_scales1: MemoryResource | None = None,
     task_class: type[DecodeGenTask] = DecodeGenTask,
     **kw: TaskKwarg,
 ) -> tuple[Task, Task]:
     """Assign each sparse K/V instruction stream to an independent load warp.
 
     Load0 alone owns Q and the persistent schedule-token throttle. Both tasks
-    consume the same logical work tile, while their K/V and sparse-metadata
-    pipelines remain disjoint.
+    consume the same logical work tile, while their K/V, sparse-metadata and
+    Sage K scale pipelines remain disjoint.
     """
 
     if not cfg.use_block_sparse:
@@ -1993,6 +2135,7 @@ def create_block_sparse_load_tasks_per_inst(
         domain=domain,
         sparse_kv_metadata0=sparse_kv_metadata0,
         sparse_softmax_metadata0=sparse_softmax_metadata0,
+        sage_k_scales0=sage_k_scales0,
         warp_idx=warp_indices[0],
         task_name="LoadTask0",
         task_class=task_class,
@@ -2010,6 +2153,7 @@ def create_block_sparse_load_tasks_per_inst(
         domain=domain,
         sparse_kv_metadata1=sparse_kv_metadata1,
         sparse_softmax_metadata1=sparse_softmax_metadata1,
+        sage_k_scales1=sage_k_scales1,
         warp_idx=warp_indices[1],
         task_name="LoadTask1",
         task_class=task_class,
@@ -2056,7 +2200,7 @@ def create_load_task_one_inst_qkv(
                 _page_offsets_consume(
                     smem_page_offsets, label.replace("load", "read_offsets")
                 )
-            for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
+            for head_dim_stage_idx in range(cfg.num_raw_kv_head_dim_stages):
                 resource.acquire()
                 getattr(resource, label)(
                     section=section, head_dim_stage_idx=head_dim_stage_idx
@@ -2276,29 +2420,36 @@ def create_mma_task_split_kv(
             FmhaStage.Head,
         )
 
+        # TMEM P aliases S, so an instance's next QK must follow the PV that
+        # reads P. A Q128 tile with SMEM P leaves S once Softmax has the scores
+        # in registers: the next QK goes first and overlaps the exponentials
+        # of this tile (``stages_q128_p_in_smem``).
+        qk_before_pv = cfg.stages_q128_p_in_smem
         with domain_loop(0, domain, 1, unroll=1):
-            pv_mma(smem_v0, smem_p0, "vp_mma_loop", KV_INST0, FmhaStage.Loop)
-            qk_mma(
-                smem_k0,
-                tmem_s0,
-                tmem_stats_done0,
-                q_desc,
-                "qk_mma_loop",
-                FmhaStage.Loop,
-            )
-            pv_mma(smem_v1, smem_p1, "vp_mma_loop", KV_INST1, FmhaStage.Loop)
-            qk_mma(
-                smem_k1,
-                tmem_s1,
-                tmem_stats_done1,
-                q_desc,
-                "qk_mma_loop",
-                FmhaStage.Loop,
-            )
+            for inst_idx, smem_k, smem_v, tmem_s, tmem_stats_done, smem_p in (
+                (KV_INST0, smem_k0, smem_v0, tmem_s0, tmem_stats_done0, smem_p0),
+                (KV_INST1, smem_k1, smem_v1, tmem_s1, tmem_stats_done1, smem_p1),
+            ):
+                if not qk_before_pv:
+                    pv_mma(smem_v, smem_p, "vp_mma_loop", inst_idx, FmhaStage.Loop)
+                qk_mma(
+                    smem_k,
+                    tmem_s,
+                    tmem_stats_done,
+                    q_desc,
+                    "qk_mma_loop",
+                    FmhaStage.Loop,
+                )
+                if qk_before_pv:
+                    pv_mma(smem_v, smem_p, "vp_mma_loop", inst_idx, FmhaStage.Loop)
+
+        # The last BMM1 has been issued once the loop ends, and BMM2 never reads
+        # Q. Releasing it here lets a persistent CTA load the next work tile's
+        # Q while the final softmax and BMM2 waves run, as the KV256 MMA does.
+        smem_q.release()
 
         pv_mma(smem_v0, smem_p0, "vp_mma_tail", KV_INST0, FmhaStage.Tail)
         pv_mma(smem_v1, smem_p1, "vp_mma_tail", KV_INST1, FmhaStage.Tail)
-        smem_q.release()
 
     def mma_schedule_prelude(
         smem_q: MemoryResource,
@@ -2512,6 +2663,98 @@ def create_mma_task_split_kv(
     )
 
 
+def create_mma_task_dual_transform_kv(
+    smem_q: MemoryResource,
+    tmem_k: MemoryResource,
+    tmem_v: MemoryResource,
+    tmem_s0: MemoryResource,
+    smem_p0: MemoryResource,
+    tmem_o: MemoryResource,
+    cfg: FmhaDecodeConfig,
+    *,
+    domain: int | cutlass.Int32,
+    **kw: TaskKwarg,
+) -> Task:
+    """Create the MMA task that reads K and V from separate converted FIFOs.
+
+    HEAD issues QK for the first tile. Each LOOP iteration issues QK for the
+    next tile before PV for the current one, so QK can proceed while Softmax
+    still owns the current P. TAIL issues the last PV after releasing Q.
+    """
+    assert cfg.uses_dual_kv_transform
+
+    @schedule
+    def mma_schedule(
+        smem_q: MemoryResource,
+        tmem_k: MemoryResource,
+        tmem_v: MemoryResource,
+        tmem_s0: MemoryResource,
+        smem_p0: MemoryResource,
+        tmem_o: MemoryResource,
+    ):
+        """Issue QK from the K FIFO and PV from the V FIFO for each work tile."""
+
+        def prelude():
+            """Initialize descriptor slots that stay valid across work tiles."""
+            smem_q.init_descriptor_state()
+            tmem_k.init_descriptor_state()
+            tmem_v.init_descriptor_state()
+            smem_p0.init_descriptor_state()
+
+        def body(q_desc):
+            """Issue the HEAD/LOOP/TAIL QK and PV waves for one work tile."""
+            _consume_staged_qk_mma(
+                tmem_k, tmem_s0, q_desc, "k_desc_0", "qk_mma_head", FmhaStage.Head, cfg
+            )
+            with domain_loop(0, domain, 1, unroll=1):
+                _consume_staged_qk_mma(
+                    tmem_k,
+                    tmem_s0,
+                    q_desc,
+                    "k_desc_0",
+                    "qk_mma_loop",
+                    FmhaStage.Loop,
+                    cfg,
+                )
+                _consume_staged_pv_mma(
+                    tmem_v,
+                    smem_p0,
+                    tmem_o,
+                    "v_desc_0",
+                    "vp_mma_loop",
+                    0,
+                    FmhaStage.Loop,
+                    cfg,
+                )
+            smem_q.release()
+            _consume_staged_pv_mma(
+                tmem_v,
+                smem_p0,
+                tmem_o,
+                "v_desc_0",
+                "vp_mma_tail",
+                0,
+                FmhaStage.Tail,
+                cfg,
+            )
+
+        _decode_work_tile_schedule_with_invariant_bridge(
+            cfg, None, prelude, lambda: smem_q.q_desc(), lambda: smem_q.wait(), body
+        )
+
+    return DecodeGenTask(
+        src_resources=[smem_q, tmem_k, tmem_v, smem_p0],
+        dst_resources=[tmem_s0, tmem_o],
+        cfg=cfg,
+        warp_idx=cfg.mma_warp_idx,
+        num_warps=cfg.mma_num_warps,
+        schedule=mma_schedule(smem_q, tmem_k, tmem_v, tmem_s0, smem_p0, tmem_o),
+        num_registers=cfg.mma_load_task_num_registers,
+        name="MmaTask",
+        **kw,
+    )
+
+
 def create_mma_task_one_inst_qkv(
     smem_q: MemoryResource,
     smem_k: MemoryResource,
@@ -2522,7 +2765,7 @@ def create_mma_task_one_inst_qkv(
     work_queue: WorkQueue | None,
     cfg: FmhaDecodeConfig,
     *,
-    tmem_stats_done: MemoryResource,
+    tmem_stats_done: MemoryResource | None,
     domain: int | cutlass.Int32,
     warp_idx: int | None = None,
     num_warps: int | None = None,
@@ -2538,14 +2781,15 @@ def create_mma_task_one_inst_qkv(
         tmem_s: MemoryResource,
         smem_p: MemoryResource,
         tmem_o: MemoryResource,
-        tmem_stats_done: MemoryResource,
+        tmem_stats_done: MemoryResource | None,
         q_desc: Any,
     ) -> None:
         """Schedule single-instance QK and PV waves across HEAD/LOOP/TAIL."""
 
         def qk_mma(q_desc, qk_mma_label: str, section: FmhaStage) -> None:
             """Issue one scheduled single-instance QK wave."""
-            tmem_stats_done.acquire()
+            if tmem_stats_done is not None:
+                tmem_stats_done.acquire()
             tmem_s.acquire()
             _issue_score_seed(tmem_s, section, cfg)
             for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
@@ -2564,7 +2808,8 @@ def create_mma_task_one_inst_qkv(
                     )
                 smem_k.release()
             tmem_s.commit()
-            tmem_stats_done.commit()
+            if tmem_stats_done is not None:
+                tmem_stats_done.commit()
 
         def pv_mma(vp_mma_label: str, section: FmhaStage) -> None:
             """Issue one scheduled single-instance PV wave."""
@@ -2595,8 +2840,10 @@ def create_mma_task_one_inst_qkv(
             qk_mma(q_desc, "qk_mma_loop", FmhaStage.Loop)
             pv_mma("vp_mma_loop", FmhaStage.Loop)
 
-        pv_mma("vp_mma_tail", FmhaStage.Tail)
+        # BMM2 never reads Q; release it before the final wave
+        # (see create_mma_task_split_kv).
         smem_q.release()
+        pv_mma("vp_mma_tail", FmhaStage.Tail)
 
     def mma_schedule_prelude(
         smem_q: MemoryResource,
@@ -2610,7 +2857,7 @@ def create_mma_task_one_inst_qkv(
         smem_v.init_descriptor_state()
         smem_p.init_descriptor_state()
 
-    @schedule
+    @_schedule_with_optional_resources
     def mma_schedule(
         smem_q: MemoryResource,
         smem_k: MemoryResource,
@@ -2618,8 +2865,8 @@ def create_mma_task_one_inst_qkv(
         tmem_s: MemoryResource,
         smem_p: MemoryResource,
         tmem_o: MemoryResource,
-        tmem_stats_done: MemoryResource,
-        work_queue: WorkQueue | None = None,
+        tmem_stats_done: MemoryResource | None,
+        work_queue: WorkQueue | None,
     ) -> None:
         """Wrap one-inst MMA work in packed persistent skip handling."""
         _decode_work_tile_schedule_with_invariant_bridge(
@@ -2640,34 +2887,16 @@ def create_mma_task_one_inst_qkv(
             ),
         )
 
-    schedule_result = (
-        mma_schedule(
-            smem_q,
-            smem_k,
-            smem_v,
-            tmem_s,
-            smem_p,
-            tmem_o,
-            tmem_stats_done,
-        )
-        if work_queue is None
-        else mma_schedule(
-            smem_q,
-            smem_k,
-            smem_v,
-            tmem_s,
-            smem_p,
-            tmem_o,
-            tmem_stats_done,
-            work_queue,
-        )
+    schedule_result = mma_schedule(
+        smem_q, smem_k, smem_v, tmem_s, smem_p, tmem_o, tmem_stats_done, work_queue
     )
     src = [smem_q, smem_k, smem_v, smem_p]
     if work_queue is not None:
         src.append(work_queue)
     return task_class(
         src_resources=src,
-        dst_resources=[tmem_s, tmem_o, tmem_stats_done],
+        dst_resources=[tmem_s, tmem_o]
+        + ([tmem_stats_done] if tmem_stats_done is not None else []),
         cfg=cfg,
         warp_idx=cfg.mma_warp_idx if warp_idx is None else warp_idx,
         num_warps=cfg.mma_num_warps if num_warps is None else num_warps,
@@ -2683,6 +2912,122 @@ def create_mma_task_one_inst_qkv(
 # Mirrors LoadTask's shared-KV cadence and converts raw K/V into the Q-side
 # MMA input type before MmaTask consumes it.
 # ======================================================================
+def create_kv_operand_transform_task(
+    smem_kv: MemoryResource,
+    converted_kv: MemoryResource,
+    cfg: FmhaDecodeConfig,
+    *,
+    domain: int | cutlass.Int32,
+    is_v: bool,
+    **kw: TaskKwarg,
+) -> Task:
+    """Create the converter for one operand of the dual K/V transform.
+
+    Each call creates one task. ``is_v`` selects its operand and warp group.
+    The destination is an FP8 SMEM ring for D256 Keeps or a TMEM FIFO for
+    the dual-transform Swaps profile. K runs one tile ahead of V, matching
+    the MMA task: HEAD converts the first K tile, each
+    LOOP iteration converts the next K (or the current V), and TAIL converts
+    the last V. Every tile converts all ``num_head_dim_stages_kv`` stages.
+    """
+    assert cfg.uses_dual_kv_transform or cfg.uses_dual_smem_transform
+    label = "transform_v0" if is_v else "transform_k0"
+    # The SMEM dual transform runs V in the transform_kv1 warp group.
+    v_warp_idx = (
+        cfg.transform_kv1_warp_idx
+        if cfg.uses_dual_smem_transform
+        else cfg.transform_v_warp_idx
+    )
+    v_num_warps = (
+        cfg.transform_kv1_num_warps
+        if cfg.uses_dual_smem_transform
+        else cfg.transform_v_num_warps
+    )
+    v_num_registers = (
+        cfg.transform_kv1_task_num_registers
+        if cfg.uses_dual_smem_transform
+        else cfg.transform_v_task_num_registers
+    )
+
+    # At D512 the four unrolled per-stage bodies of each converter crowd the
+    # Q64 softmax out of the instruction cache. Register-prefetched D256 also
+    # keeps one conversion body per operand. Select the head slice at run time.
+    stages = cfg.num_head_dim_stages_kv
+    early_prefetch = cfg.uses_prefetched_smem_nvfp4_transform
+    flatten_loop = stages == 4 or early_prefetch
+
+    @schedule
+    def conversion_schedule(smem_kv: MemoryResource, converted_kv: MemoryResource):
+        """Convert one operand's raw ring into its converted FIFO for each work tile."""
+        smem_kv.init_descriptor_state()
+
+        def body():
+            """Convert every tile of one work tile into the converted FIFO."""
+            converted_kv.init_load_state()
+
+            def convert_stage(work):
+                """Convert one raw stage into one converted FIFO slot."""
+                converted_kv.acquire()
+                smem_kv.wait()
+                work()
+                converted_kv.commit()
+                smem_kv.release()
+
+            def convert_prefetched_stage(read_row):
+                """Release the raw slot before waiting for the FP8 destination."""
+                smem_kv.wait()
+                packet = read_row()
+                smem_kv.release()
+                converted_kv.acquire()
+                converted_kv.transform_prefetched_row(packet=packet)
+                converted_kv.commit()
+
+            def convert_tile():
+                """Convert one KV tile, one head-dimension stage at a time."""
+                for head_stage in range(stages):
+                    if early_prefetch:
+                        convert_prefetched_stage(
+                            lambda head_stage=head_stage: smem_kv.prefetch_nvfp4_row(
+                                head_dim_stage_idx=head_stage
+                            )
+                        )
+                    else:
+                        convert_stage(
+                            lambda head_stage=head_stage: getattr(converted_kv, label)(
+                                head_dim_stage_idx=head_stage
+                            )
+                        )
+
+            if not is_v:
+                convert_tile()
+            if flatten_loop:
+                with domain_loop(0, domain * stages, 1, unroll=1):
+                    if early_prefetch:
+                        convert_prefetched_stage(smem_kv.prefetch_nvfp4_loop_row)
+                    else:
+                        convert_stage(getattr(converted_kv, f"{label}_loop_stage"))
+            else:
+                with domain_loop(0, domain, 1, unroll=1):
+                    convert_tile()
+            if is_v:
+                convert_tile()
+
+        _decode_work_tile_schedule(cfg, None, body)
+
+    return DecodeGenTask(
+        src_resources=[smem_kv],
+        dst_resources=[converted_kv],
+        cfg=cfg,
+        warp_idx=v_warp_idx if is_v else cfg.transform_kv_warp_idx,
+        num_warps=v_num_warps if is_v else cfg.transform_kv_num_warps,
+        schedule=conversion_schedule(smem_kv, converted_kv),
+        num_registers=v_num_registers if is_v else cfg.transform_kv_task_num_registers,
+        name="TransformVTask" if is_v else "TransformKTask",
+        domain_scale=stages if flatten_loop else 1,
+        **kw,
+    )
+
+
 def create_transform_kv_task(
     smem_kv: MemoryResource | None,
     smem_k0: MemoryResource | None,
@@ -2695,9 +3040,14 @@ def create_transform_kv_task(
     *,
     domain: int | cutlass.Int32,
     task_class: type[DecodeGenTask] = DecodeGenTask,
+    inst_id: int | None = None,
     **kw: TaskKwarg,
 ) -> Task:
     """Create the K/V transform task.
+
+    ``inst_id`` restricts the task to one KV instance's stream, converted
+    into that instance's own ring by the transform_kv (instance 0) or
+    transform_kv1 (instance 1) warp group.
 
     Consume one shared ``smem_kv``, or the four split `smem_k0/k1/v0/v1`
     and publish the same ordered K0/V0/K1/V1 stream into ``smem_transformed_kv``.
@@ -2713,6 +3063,11 @@ def create_transform_kv_task(
     tail_labels = (
         ("transform_v0",) if cfg.num_insts_kv == 1 else ("transform_v0", "transform_v1")
     )
+    if inst_id is not None:
+        # Same HEAD/LOOP/TAIL order as the MMA task's use of this instance.
+        head_labels = (f"transform_k{inst_id}",)
+        loop_labels = (f"transform_k{inst_id}", f"transform_v{inst_id}")
+        tail_labels = (f"transform_v{inst_id}",)
 
     split_sources = (smem_k0, smem_k1, smem_v0, smem_v1)
     use_split_sources = smem_kv is None
@@ -2720,6 +3075,23 @@ def create_transform_kv_task(
         raise ValueError(
             "create_transform_kv_task requires either smem_kv, or smem_k0, smem_k1, smem_v0, and smem_v1"
         )
+    # One shared raw ring with several head-dimension stages can run its
+    # steady state once per raw stage, letting the TMEM converter pick K or V
+    # and the stage at run time. Unrolling every (operand, stage) pair puts
+    # 2 * num_head_dim_stages_kv converter bodies in the hot loop (about 16 KB
+    # of code at D512). With the larger D512 Q32 softmax and correction code
+    # that overflows the instruction cache (GB300 B128/KV128K/sQ4: 4.39 ->
+    # 3.79 ms); narrower tiles fit and keep the unrolled bodies (D512 Q8/Q16
+    # and D256 Q8/Q16 were 5-12% slower flattened).
+    loop_stages_per_step = 2 * cfg.num_head_dim_stages_kv
+    flatten_loop = (
+        cfg.store_transformed_kv_in_tmem
+        and cfg.num_insts_kv == 1
+        and inst_id is None
+        and not use_split_sources
+        and cfg.num_head_dim_stages_kv == 4
+        and cfg.tile_size_q >= 32
+    )
 
     def transform_kv_schedule_body(
         smem_transformed_kv: MemoryResource,
@@ -2730,6 +3102,18 @@ def create_transform_kv_task(
 
         def transform_one(label: str) -> None:
             source = source_for_label(label)
+            if cfg.num_raw_kv_head_dim_stages == 1 < cfg.num_head_dim_stages_kv:
+                # One raw stage holds every head-dim slice: convert all of
+                # them before returning it to the loader.
+                source.wait()
+                for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
+                    smem_transformed_kv.acquire()
+                    getattr(smem_transformed_kv, label)(
+                        head_dim_stage_idx=head_dim_stage_idx
+                    )
+                    smem_transformed_kv.commit()
+                source.release()
+                return
             for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
                 smem_transformed_kv.acquire()
                 source.wait()
@@ -2745,9 +3129,18 @@ def create_transform_kv_task(
         # Keep the transformed-K/V steady state as one compact runtime loop.
         # Static decode domains can be large, and the compiler default may
         # otherwise fully unroll this transform body once per K/V tile.
-        with domain_loop(0, domain, 1, unroll=1):
-            for label in loop_labels:
-                transform_one(label)
+        if flatten_loop:
+            source = source_for_label(loop_labels[0])
+            with domain_loop(0, domain * loop_stages_per_step, 1, unroll=1):
+                smem_transformed_kv.acquire()
+                source.wait()
+                smem_transformed_kv.transform_kv_loop_stage()
+                smem_transformed_kv.commit()
+                source.release()
+        else:
+            with domain_loop(0, domain, 1, unroll=1):
+                for label in loop_labels:
+                    transform_one(label)
 
         for label in tail_labels:
             transform_one(label)
@@ -2814,6 +3207,107 @@ def create_transform_kv_task(
         src_resources=src,
         dst_resources=[smem_transformed_kv],
         cfg=cfg,
+        warp_idx=cfg.transform_kv1_warp_idx
+        if inst_id == 1
+        else cfg.transform_kv_warp_idx,
+        num_warps=(
+            cfg.transform_kv1_num_warps if inst_id == 1 else cfg.transform_kv_num_warps
+        ),
+        schedule=captured_schedule,
+        num_registers=(
+            cfg.transform_kv1_task_num_registers
+            if inst_id == 1
+            else cfg.transform_kv_task_num_registers
+        ),
+        name="TransformKv1Task" if inst_id == 1 else "TransformKvTask",
+        domain_scale=loop_stages_per_step if flatten_loop else 1,
+        **kw,
+    )
+
+
+def create_nvfp4_keeps_transform_task(
+    smem_kv_raw: MemoryResource,
+    smem_k0: MemoryResource,
+    smem_v0: MemoryResource,
+    work_queue: WorkQueue | None,
+    cfg: FmhaDecodeConfig,
+    *,
+    domain: int | cutlass.Int32,
+    task_class: type[DecodeGenTask] = DecodeGenTask,
+    **kw: TaskKwarg,
+) -> Task:
+    """Feed an FP8 or BF16 KeepsMmaAb pipeline from a raw NVFP4 ring.
+
+    The shared K/V load task fills ``smem_kv_raw`` in the order K(head),
+    then K(i+1), V(i) per loop iteration, then V(tail); this task converts
+    each raw stage, in the same order, into the matching K or V ring: one
+    D256 stage for FP8, or one stage per D128 head-dim slice for BF16.
+    """
+    assert cfg.uses_keeps_transformed_kv and cfg.num_insts_kv == 1
+
+    def transform_body(
+        smem_kv_raw: MemoryResource,
+        smem_k0: MemoryResource,
+        smem_v0: MemoryResource,
+    ) -> None:
+        """Convert one work tile's raw stages in the load task's K/V order."""
+        smem_k0.init_load_state()
+        smem_v0.init_load_state()
+
+        def transform_one(dst: MemoryResource, kv_kind: int) -> None:
+            """Convert the next raw ``kv_kind`` stage into ``dst``, then return it.
+
+            ConsWait on the raw ring, ProdAcquire/Work/Commit on the K/V ring
+            for each head-dim stage, and only then ConsRelease: the loader may
+            overwrite the raw stage once its rows have been read (into
+            registers, with register capture, before the first acquire).
+            """
+            smem_kv_raw.wait()
+            if cfg.uses_nvfp4_raw_register_capture:
+                # A single raw stage: read it into registers and return it
+                # first, so the loader refills it during the conversion.
+                smem_kv_raw.capture_tile(kv_kind=kv_kind)
+                smem_kv_raw.release()
+            for head_dim_stage_idx in range(cfg.num_head_dim_stages_kv):
+                dst.acquire()
+                dst.transform_from_raw(head_dim_stage_idx=head_dim_stage_idx)
+                dst.commit()
+            if not cfg.uses_nvfp4_raw_register_capture:
+                smem_kv_raw.release()
+
+        transform_one(smem_k0, KV_KIND_K)
+        with domain_loop(0, domain, 1, unroll=1):
+            transform_one(smem_k0, KV_KIND_K)
+            transform_one(smem_v0, KV_KIND_V)
+        transform_one(smem_v0, KV_KIND_V)
+
+    @schedule
+    def transform_schedule(
+        smem_kv_raw: MemoryResource,
+        smem_k0: MemoryResource,
+        smem_v0: MemoryResource,
+        work_queue: WorkQueue | None = None,
+    ) -> None:
+        """Bind the raw ring's consumer state, then run each work tile."""
+        smem_kv_raw.init_descriptor_state()
+        _decode_work_tile_schedule(
+            cfg,
+            work_queue,
+            lambda: transform_body(smem_kv_raw, smem_k0, smem_v0),
+        )
+
+    captured_schedule = (
+        transform_schedule(smem_kv_raw, smem_k0, smem_v0)
+        if work_queue is None
+        else transform_schedule(smem_kv_raw, smem_k0, smem_v0, work_queue)
+    )
+    src = [smem_kv_raw]
+    if work_queue is not None:
+        src.append(work_queue)
+    return task_class(
+        src_resources=src,
+        dst_resources=[smem_k0, smem_v0],
+        cfg=cfg,
         warp_idx=cfg.transform_kv_warp_idx,
         num_warps=cfg.transform_kv_num_warps,
         schedule=captured_schedule,
@@ -2844,13 +3338,20 @@ def create_mma_task(
     *,
     domain: int | cutlass.Int32,
     task_class: type[DecodeGenTask] = DecodeGenTask,
+    smem_kv1: MemoryResource | None = None,
     **kw: TaskKwarg,
 ) -> Task:
-    """Create the MMA task for the shared K/V ring path."""
+    """Create the MMA task for the shared K/V ring path.
+
+    ``smem_kv1``, when given, supplies instance 1's K/V descriptors from its
+    own ring (per-instance converters); otherwise both instances read
+    ``smem_kv``.
+    """
 
     def mma_schedule_body(
         smem_q: MemoryResource,
         smem_kv: MemoryResource,
+        smem_kv1: MemoryResource,
         tmem_s0: MemoryResource,
         tmem_s1: MemoryResource | None,
         smem_p0: MemoryResource,
@@ -2874,7 +3375,7 @@ def create_mma_task(
         )
         if cfg.num_insts_kv != 1:
             _consume_staged_qk_mma(
-                smem_kv,
+                smem_kv1,
                 tmem_s1,
                 q_desc,
                 "k_desc_1",
@@ -2922,7 +3423,7 @@ def create_mma_task(
             if cfg.num_insts_kv != 1:
                 if cfg.uses_two_inst_tmem_p:
                     _consume_staged_pv_mma(
-                        smem_kv,
+                        smem_kv1,
                         smem_p1,
                         tmem_o,
                         "v_desc_1",
@@ -2932,7 +3433,7 @@ def create_mma_task(
                         cfg,
                     )
                 _consume_staged_qk_mma(
-                    smem_kv,
+                    smem_kv1,
                     tmem_s1,
                     q_desc,
                     "k_desc_1",
@@ -2942,7 +3443,7 @@ def create_mma_task(
                 )
                 if not cfg.uses_two_inst_tmem_p:
                     _consume_staged_pv_mma(
-                        smem_kv,
+                        smem_kv1,
                         smem_p1,
                         tmem_o,
                         "v_desc_1",
@@ -2971,7 +3472,7 @@ def create_mma_task(
         )
         if cfg.num_insts_kv != 1:
             _consume_staged_pv_mma(
-                smem_kv,
+                smem_kv1,
                 smem_p1,
                 tmem_o,
                 "v_desc_1",
@@ -2984,12 +3485,15 @@ def create_mma_task(
     def mma_schedule_prelude(
         smem_q: MemoryResource,
         smem_kv: MemoryResource,
+        smem_kv1: MemoryResource | None,
         smem_p0: MemoryResource,
         smem_p1: MemoryResource | None,
     ) -> None:
         """Initialize invariant shared-ring descriptor slots."""
         smem_q.init_descriptor_state()
         smem_kv.init_descriptor_state()
+        if smem_kv1 is not None:
+            smem_kv1.init_descriptor_state()
         smem_p0.init_descriptor_state()
         if cfg.num_insts_kv != 1:
             assert smem_p1 is not None
@@ -2999,6 +3503,7 @@ def create_mma_task(
     def mma_schedule(
         smem_q: MemoryResource,
         smem_kv: MemoryResource,
+        smem_kv1: MemoryResource | None,
         tmem_s0: MemoryResource,
         tmem_s1: MemoryResource | None,
         smem_p0: MemoryResource,
@@ -3013,6 +3518,7 @@ def create_mma_task(
             lambda: mma_schedule_prelude(
                 smem_q,
                 smem_kv,
+                smem_kv1,
                 smem_p0,
                 smem_p1,
             ),
@@ -3021,6 +3527,7 @@ def create_mma_task(
             lambda q_desc: mma_schedule_body(
                 smem_q,
                 smem_kv,
+                smem_kv if smem_kv1 is None else smem_kv1,
                 tmem_s0,
                 tmem_s1,
                 smem_p0,
@@ -3033,6 +3540,7 @@ def create_mma_task(
     captured_schedule = mma_schedule(
         smem_q,
         smem_kv,
+        smem_kv1,
         tmem_s0,
         tmem_s1,
         smem_p0,
@@ -3041,6 +3549,8 @@ def create_mma_task(
         work_queue,
     )
     src = [smem_q, smem_kv, smem_p0]
+    if smem_kv1 is not None:
+        src.append(smem_kv1)
     dst = [tmem_s0, tmem_o]
     if cfg.num_insts_kv != 1:
         src.append(smem_p1)
@@ -3060,6 +3570,12 @@ def create_mma_task(
     )
 
 
+def reads_memberships_from_gmem(tmem_s: MemoryResource) -> bool:
+    """Whether Softmax reads grouped-Q page memberships from GMEM."""
+    page_offsets = getattr(tmem_s, "page_offsets_ref", None)
+    return page_offsets is not None and not page_offsets.cache_memberships_in_smem
+
+
 def _softmax_schedule_body(
     cfg: FmhaDecodeConfig,
     inst_id: int,
@@ -3072,14 +3588,12 @@ def _softmax_schedule_body(
     sparse_softmax_metadata: MemoryResource | None,
     membership_lifetime: MemoryResource | None,
     sage_k_scales: MemoryResource | None,
-    sage_summary_k_scales: MemoryResource | None,
-    sage_scales_in_smem: tuple[bool, ...] = (),
+    memberships_in_gmem: bool = False,
 ) -> None:
     """Build one softmax instance's loop, P publication, and final stats handoff.
 
     Both instances run this body and differ only in their side of the P
-    baton. ``sage_scales_in_smem`` flags the scale resources in SMEM form,
-    which carry a pipeline; schedule proxies cannot answer it themselves.
+    baton.
     """
     if membership_lifetime is not None:
         membership_lifetime.wait()
@@ -3096,16 +3610,16 @@ def _softmax_schedule_body(
         # The lane's Q row is fixed for the work tile.
         sage_q_scale = tmem_s.load_sage_q_scale()
     # The work framework rejects ``None`` arguments, so each Sage/sparse
-    # combination is its own work callable. A single-geometry plan passes
-    # its one routed ``sfK`` array under both names.
-    sage_scales = [r for r in (sage_k_scales, sage_summary_k_scales) if r is not None]
-    sage_smem_scales = [
-        r
-        for r, in_smem in zip(sage_scales, sage_scales_in_smem, strict=True)
-        if in_smem
-    ]
+    # combination is its own work callable.
     use_sparse = sparse_softmax_metadata is not None
     use_sage = cfg.use_sage_attention
+    # The ``sfK`` words sit in the instance's ring, which the load warp fills
+    # with each tile. They are read in place, so the ring stage stays held
+    # through the last pass that reads them: the max pass for dequantized
+    # scores, else the P pass.
+    releases_sage_stage_after_max = (
+        cfg.sage_score_scaling() is SageScoreScaling.DEQUANTIZED
+    )
     compute_softmax_loop = {
         (False, False): tmem_s.compute_softmax_loop,
         (False, True): tmem_s.compute_sage_softmax_loop,
@@ -3119,6 +3633,16 @@ def _softmax_schedule_body(
         (True, True): smem_p.compute_sage_proxy_route_p_fragments,
     }[(cfg.use_block_sparse_proxy_routes, use_sage)]
 
+    # GMEM-resident grouped-Q page memberships are independent of S; see
+    # FmhaDecodeConfig.preloads_page_memberships.
+    preloads_memberships = (
+        cfg.preloads_page_memberships
+        and not use_sparse
+        and not use_sage
+        and memberships_in_gmem
+    )
+    if cutlass.const_expr(preloads_memberships):
+        page_membership_arr = tmem_s.load_first_page_memberships()
     with domain_loop(0, domain, 1, unroll=1) as d:
         if use_sparse:
             # Consume the independent metadata stream first so its SMEM
@@ -3135,35 +3659,12 @@ def _softmax_schedule_body(
                 sparse_token_word2,
                 sparse_token_word3,
             ) = sparse_softmax_metadata.load_route()
-            if cutlass.const_expr(cfg.use_sage_attention):
-                # Take the route's ``sfK`` words before the metadata stage
-                # is released. Each iteration fills and publishes this tile's
-                # words only; the second stage lets the fill overlap the
-                # previous tile's P pass on the instance's other warps.
-                for scales in sage_smem_scales:
-                    scales.acquire()
-                    scales.publish_route_tile(route_flags=sparse_route_flags)
-                    scales.commit()
-                    scales.wait()
-                sage_scale_arr = sage_k_scales.take_route_tile(
-                    route_flags=sparse_route_flags
-                )
-                sage_summary_scale_arr = sage_scale_arr
-                if sage_summary_k_scales is not None:
-                    sage_summary_scale_arr = sage_summary_k_scales.take_route_tile(
-                        route_flags=sparse_route_flags
-                    )
             sparse_softmax_metadata.release()
-        if cutlass.const_expr(cfg.use_sage_attention and not use_sparse):
-            # Issue the dense tile's ``sfK`` loads before the score wait so
-            # they hide behind the QK MMA.
-            for scales in sage_smem_scales:
-                scales.acquire()
-                scales.publish_tile()
-                scales.commit()
-                scales.wait()
-            sage_scale_arr = sage_k_scales.take_tile()
-            sage_summary_scale_arr = sage_scale_arr
+        if cutlass.const_expr(use_sage):
+            # ConsWait/ConsWork: the tile's ``sfK`` words; both passes read
+            # the waited stage through its routed offset.
+            sage_k_scales.wait()
+            sage_k_stage_bytes = sage_k_scales.open_stage()
         # ConsWait/ConsWork: load S from TMEM and compute the tile max.
         tmem_s.wait()
         softmax_loop_kwargs = dict(
@@ -3172,10 +3673,12 @@ def _softmax_schedule_body(
             new_max_arr=new_max_arr,
             s_arr=s_arr,
         )
+        if cutlass.const_expr(preloads_memberships):
+            compute_softmax_loop = tmem_s.compute_softmax_loop_with_memberships
+            softmax_loop_kwargs["page_membership_arr"] = page_membership_arr
         if cutlass.const_expr(cfg.use_sage_attention):
             softmax_loop_kwargs["sage_q_scale"] = sage_q_scale
-            softmax_loop_kwargs["sage_scale_arr"] = sage_scale_arr
-            softmax_loop_kwargs["sage_summary_scale_arr"] = sage_summary_scale_arr
+            softmax_loop_kwargs["sage_k_stage_bytes"] = sage_k_stage_bytes
         if use_sparse:
             softmax_loop_kwargs.update(
                 sparse_origin0=sparse_origin0,
@@ -3189,9 +3692,19 @@ def _softmax_schedule_body(
         old_max_arr, sum_arr, new_max_arr, s_arr = compute_softmax_loop(
             **softmax_loop_kwargs
         )
-        if cutlass.const_expr(not cfg.use_keeps_mma_ab or not cfg.uses_tmem_p):
+        if cutlass.const_expr(preloads_memberships):
+            page_membership_arr = tmem_s.load_next_page_memberships(
+                page_membership_arr=page_membership_arr
+            )
+        if cutlass.const_expr(releases_sage_stage_after_max):
+            # The scores came back dequantized; the P pass reads no words.
+            sage_k_scales.release()
+        if cutlass.const_expr(
+            (not cfg.use_keeps_mma_ab or not cfg.uses_tmem_p)
+            and not cfg.streams_scores_in_q32_bands
+        ):
             # ConsRelease: free S once the scores are in registers unless
-            # a Keeps TMEM-P operand still aliases the consumed columns.
+            # a Keeps TMEM-P operand or streamed Swaps P pass still reads them.
             tmem_s.release()
         # Publish old/new max before the P path so correction can observe
         # the same stats order as the decode pipeline.
@@ -3209,8 +3722,7 @@ def _softmax_schedule_body(
             p_fragments_kwargs = dict(new_max_arr=new_max_arr)
             if cutlass.const_expr(cfg.use_sage_attention):
                 p_fragments_kwargs["sage_q_scale"] = sage_q_scale
-                p_fragments_kwargs["sage_scale_arr"] = sage_scale_arr
-                p_fragments_kwargs["sage_summary_scale_arr"] = sage_summary_scale_arr
+                p_fragments_kwargs["sage_k_stage_bytes"] = sage_k_stage_bytes
             if cutlass.const_expr(cfg.use_block_sparse_proxy_routes):
                 p_fragments_kwargs["route_flags"] = sparse_route_flags
             compute_p_fragments(**p_fragments_kwargs)
@@ -3234,6 +3746,12 @@ def _softmax_schedule_body(
                     keeps_route_flags=sparse_route_flags,
                     swaps_route_flags=sparse_token_word2,
                 )
+            elif cutlass.const_expr(use_sage):
+                smem_p.compute_sage_p(
+                    new_max_arr=new_max_arr,
+                    s_arr=s_arr,
+                    sage_q_scale=sage_q_scale,
+                )
             else:
                 smem_p.compute_p(
                     new_max_arr=new_max_arr,
@@ -3245,14 +3763,16 @@ def _softmax_schedule_body(
                     tmem_softmax_order.release_softmax1()
                 else:
                     tmem_softmax_order.release_softmax0()
-        if cutlass.const_expr(cfg.use_keeps_mma_ab and cfg.uses_tmem_p):
-            # TMEM-P has consumed the aliased S columns, so the next QK
-            # wave can now overwrite S.
+        if cutlass.const_expr(
+            (cfg.use_keeps_mma_ab and cfg.uses_tmem_p)
+            or cfg.streams_scores_in_q32_bands
+        ):
+            # P has consumed the retained S columns, so the next QK wave
+            # can now overwrite them.
             tmem_s.release()
-        if cutlass.const_expr(cfg.use_sage_attention):
-            # ConsRelease: both passes have read this tile's ``sfK`` slot.
-            for scales in sage_smem_scales:
-                scales.release()
+        if cutlass.const_expr(use_sage and not releases_sage_stage_after_max):
+            # ConsRelease: both passes have read this tile's ``sfK`` words.
+            sage_k_scales.release()
         # ProdWork: FP8 path applies the cross-resource sum correction
         # before TmemS.reduce_sums publishes the new running sums.
         tmem_softmax_global.global_correction(
@@ -3319,14 +3839,11 @@ def create_softmax0_task(
     domain: int | cutlass.Int32,
     membership_lifetime: MemoryResource | None = None,
     sage_k_scales: MemoryResource | None = None,
-    sage_summary_k_scales: MemoryResource | None = None,
     task_class: type[DecodeGenTask] = DecodeGenTask,
     **kw: TaskKwarg,
 ) -> Task:
     """Create the first softmax task, including optional ordered publication."""
-
-    sage_scales = [r for r in (sage_k_scales, sage_summary_k_scales) if r is not None]
-    sage_scales_in_smem = tuple(r.in_smem for r in sage_scales)
+    memberships_in_gmem = reads_memberships_from_gmem(tmem_s0)
 
     @_schedule_with_optional_resources
     def softmax0_schedule(
@@ -3338,7 +3855,6 @@ def create_softmax0_task(
         sparse_softmax_metadata: MemoryResource | None,
         membership_lifetime: MemoryResource | None,
         sage_k_scales: MemoryResource | None,
-        sage_summary_k_scales: MemoryResource | None,
         work_queue: WorkQueue | None,
     ) -> None:
         """Schedule softmax0 with the supplied order and sparse resources."""
@@ -3357,8 +3873,7 @@ def create_softmax0_task(
                 sparse_softmax_metadata,
                 membership_lifetime,
                 sage_k_scales,
-                sage_summary_k_scales,
-                sage_scales_in_smem,
+                memberships_in_gmem=memberships_in_gmem,
             ),
         )
 
@@ -3371,7 +3886,6 @@ def create_softmax0_task(
         sparse_softmax_metadata,
         membership_lifetime,
         sage_k_scales,
-        sage_summary_k_scales,
         work_queue,
     )
     src = [tmem_s0]
@@ -3379,12 +3893,11 @@ def create_softmax0_task(
         src.append(sparse_softmax_metadata)
     if membership_lifetime is not None:
         src.append(membership_lifetime)
-    # The scale resources are produced and consumed by this task.
-    src.extend(sage_scales)
+    if sage_k_scales is not None:
+        src.append(sage_k_scales)
     if work_queue is not None:
         src.append(work_queue)
     dst = [tmem_softmax_local0, smem_p0, tmem_softmax_global0]
-    dst.extend(r for r in sage_scales if r.in_smem)
     if tmem_softmax_order is not None:
         dst.append(tmem_softmax_order)
     return task_class(
@@ -3417,14 +3930,11 @@ def create_softmax1_task(
     domain: int | cutlass.Int32,
     membership_lifetime: MemoryResource | None = None,
     sage_k_scales: MemoryResource | None = None,
-    sage_summary_k_scales: MemoryResource | None = None,
     task_class: type[DecodeGenTask] = DecodeGenTask,
     **kw: TaskKwarg,
 ) -> Task:
     """Create the second softmax task, including optional ordered publication."""
-
-    sage_scales = [r for r in (sage_k_scales, sage_summary_k_scales) if r is not None]
-    sage_scales_in_smem = tuple(r.in_smem for r in sage_scales)
+    memberships_in_gmem = reads_memberships_from_gmem(tmem_s1)
 
     @_schedule_with_optional_resources
     def softmax1_schedule(
@@ -3436,7 +3946,6 @@ def create_softmax1_task(
         sparse_softmax_metadata: MemoryResource | None,
         membership_lifetime: MemoryResource | None,
         sage_k_scales: MemoryResource | None,
-        sage_summary_k_scales: MemoryResource | None,
         work_queue: WorkQueue | None,
     ) -> None:
         """Schedule softmax1 with the supplied order and sparse resources."""
@@ -3461,8 +3970,7 @@ def create_softmax1_task(
                 sparse_softmax_metadata,
                 membership_lifetime,
                 sage_k_scales,
-                sage_summary_k_scales,
-                sage_scales_in_smem,
+                memberships_in_gmem=memberships_in_gmem,
             ),
         )
 
@@ -3475,7 +3983,6 @@ def create_softmax1_task(
         sparse_softmax_metadata,
         membership_lifetime,
         sage_k_scales,
-        sage_summary_k_scales,
         work_queue,
     )
     src = [tmem_s1]
@@ -3485,18 +3992,14 @@ def create_softmax1_task(
         src.append(tmem_softmax_order)
     if membership_lifetime is not None:
         src.append(membership_lifetime)
-    # The scale resources are produced and consumed by this task.
-    src.extend(sage_scales)
+    if sage_k_scales is not None:
+        src.append(sage_k_scales)
     if work_queue is not None:
         src.append(work_queue)
+    dst = [tmem_softmax_local1, smem_p1, tmem_softmax_global1]
     return task_class(
         src_resources=src,
-        dst_resources=[
-            tmem_softmax_local1,
-            smem_p1,
-            tmem_softmax_global1,
-            *(r for r in sage_scales if r.in_smem),
-        ],
+        dst_resources=dst,
         q_bound_resources=((tmem_s1, False),),
         cfg=cfg,
         warp_idx=cfg.softmax1_warp_idx,
@@ -4098,7 +4601,7 @@ def create_padding_task(
         warp_idx=warp_idx,
         num_warps=num_warps,
         schedule=captured_schedule,
-        num_registers=cfg.mma_load_task_num_registers,
+        num_registers=cfg.padding_task_num_registers(warp_idx, num_warps),
         name="PaddingTask",
         **kw,
     )
